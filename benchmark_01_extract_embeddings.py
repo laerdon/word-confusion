@@ -156,10 +156,50 @@ def load_breadth_csv(word):
 # Main
 # ---------------------------------------------------------------------------
 
+def expected_target_pkls():
+    """All pkl paths that step 01 should produce for target words."""
+    paths = []
+    for word in cfg.TARGET_WORDS:
+        d = cfg.BENCHMARK_EMBEDDINGS_DIR
+        paths += [
+            os.path.join(d, f"{word}_baseline.pkl"),
+            os.path.join(d, f"{word}_sentiment_positive.pkl"),
+            os.path.join(d, f"{word}_sentiment_negative.pkl"),
+            os.path.join(d, f"{word}_intensity_high_intensity.pkl"),
+            os.path.join(d, f"{word}_intensity_low_intensity.pkl"),
+            os.path.join(d, f"{word}_breadth_breadth.pkl"),
+        ]
+    return paths
+
+
+def expected_feature_pkls():
+    """All pkl paths that step 01 should produce for feature words."""
+    paths = []
+    for axis, feature_words in AXIS_FEATURE_WORDS.items():
+        for fw in feature_words:
+            paths.append(os.path.join(cfg.BENCHMARK_EMBEDDINGS_DIR,
+                                      f"feature_{axis}_{fw}.pkl"))
+    return paths
+
+
 def main():
     random.seed(cfg.SEED)
     os.makedirs(cfg.BENCHMARK_EMBEDDINGS_DIR, exist_ok=True)
 
+    print(f"[info] embeddings directory: {cfg.BENCHMARK_EMBEDDINGS_DIR}")
+
+    # Determine what still needs to be done before loading BERT
+    missing_target  = [p for p in expected_target_pkls()  if not os.path.exists(p)]
+    missing_feature = [p for p in expected_feature_pkls() if not os.path.exists(p)]
+
+    if not missing_target and not missing_feature:
+        print("[pass] all embeddings already exist — nothing to do")
+        return
+
+    print(f"[info] missing target embeddings:  {len(missing_target)}")
+    print(f"[info] missing feature embeddings: {len(missing_feature)}")
+
+    # Load BERT only now that we know work is needed
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[info] device: {device}")
 
@@ -168,14 +208,19 @@ def main():
     model.eval().to(device)
     print(f"[info] model: {cfg.MODEL_NAME}")
 
-    all_sentences = []   # collect for feature word extraction
+    # We always need baseline sentences for feature word extraction if any
+    # feature embeddings are missing — but only load CSVs for those words
+    # whose target pkls or feature pkls are actually missing.
+    all_sentences = []
 
     for word in tqdm(cfg.TARGET_WORDS, desc="target embeddings"):
         print(f"\n[word] {word}")
 
-        # --- sentiment ---
+        # --- sentiment (also provides the shared baseline) ---
         baselines, positives, negatives = load_sentiment_csv(word)
-        all_sentences.extend(baselines)
+        # Collect baselines for feature word extraction if needed
+        if missing_feature:
+            all_sentences.extend(baselines)
 
         for tag, sents in [("baseline", baselines),
                             ("sentiment_positive", positives),
@@ -203,9 +248,9 @@ def main():
             print(f"  {tag}: {len(embs)} embeddings")
 
         # --- breadth ---
-        breadth_sents = load_breadth_csv(word)
         out = os.path.join(cfg.BENCHMARK_EMBEDDINGS_DIR, f"{word}_breadth_breadth.pkl")
         if not os.path.exists(out):
+            breadth_sents = load_breadth_csv(word)
             pool = random.sample(breadth_sents, min(cfg.MAX_CONTEXTS_PER_WORD, len(breadth_sents)))
             embs = embed_sentences(model, tokenizer, pool, word, device)
             save_pkl(embs, out)
@@ -214,33 +259,35 @@ def main():
             print("  [skip] breadth_breadth")
 
     # --- feature word embeddings (one set per axis) ---
-    print("\n[info] extracting feature word embeddings...")
+    if not missing_feature:
+        print("\n[info] all feature embeddings already exist — skipping")
+    else:
+        print("\n[info] extracting feature word embeddings...")
 
-    for axis, feature_words in AXIS_FEATURE_WORDS.items():
-        print(f"  axis: {axis}")
-        fw_set = set(feature_words)
+        for axis, feature_words in AXIS_FEATURE_WORDS.items():
+            print(f"  axis: {axis}")
+            fw_set = set(feature_words)
 
-        # Index sentences by feature word
-        fw_sentences = {fw: [] for fw in feature_words}
-        for sent in all_sentences:
-            tokens = set(sent.lower().split())
-            for fw in tokens & fw_set:
-                fw_sentences[fw].append(sent)
+            fw_sentences = {fw: [] for fw in feature_words}
+            for sent in all_sentences:
+                tokens = set(sent.lower().split())
+                for fw in tokens & fw_set:
+                    fw_sentences[fw].append(sent)
 
-        found = sum(1 for fw in feature_words if fw_sentences[fw])
-        print(f"    {found}/{len(feature_words)} feature words found in baselines")
+            found = sum(1 for fw in feature_words if fw_sentences[fw])
+            print(f"    {found}/{len(feature_words)} feature words found in baselines")
 
-        for fw in tqdm(feature_words, desc=f"  {axis} features", leave=False):
-            out = os.path.join(cfg.BENCHMARK_EMBEDDINGS_DIR, f"feature_{axis}_{fw}.pkl")
-            if os.path.exists(out):
-                continue
-            sents = fw_sentences[fw]
-            if not sents:
-                continue
-            pool = random.sample(sents, min(cfg.MAX_CONTEXTS_PER_WORD, len(sents)))
-            embs = embed_sentences(model, tokenizer, pool, fw, device)
-            if embs:
-                save_pkl(embs, out)
+            for fw in tqdm(feature_words, desc=f"  {axis} features", leave=False):
+                out = os.path.join(cfg.BENCHMARK_EMBEDDINGS_DIR, f"feature_{axis}_{fw}.pkl")
+                if os.path.exists(out):
+                    continue
+                sents = fw_sentences[fw]
+                if not sents:
+                    continue
+                pool = random.sample(sents, min(cfg.MAX_CONTEXTS_PER_WORD, len(sents)))
+                embs = embed_sentences(model, tokenizer, pool, fw, device)
+                if embs:
+                    save_pkl(embs, out)
 
     print("\n[pass] all embeddings extracted")
 

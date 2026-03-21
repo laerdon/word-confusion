@@ -20,7 +20,6 @@ import pickle
 import random
 
 import numpy as np
-from scipy.spatial.distance import cosine
 from tqdm import tqdm
 
 import benchmark_config as cfg
@@ -31,37 +30,39 @@ def load_pkl(path):
         return pickle.load(f)
 
 
-def build_mixed_t1(embs_baseline, embs_variation, alpha, total_size, rng):
-    """Sample a mixed T1 dict: alpha fraction variation, rest baseline."""
+def build_mixed_t1(arr_baseline, arr_variation, alpha, total_size, rng):
+    """Build a mixed T1 numpy array: alpha fraction variation, rest baseline."""
     n_var  = round(alpha * total_size)
     n_base = total_size - n_var
-    result = {}
-    idx = 0
-    if n_var > 0 and embs_variation:
-        for k in rng.choices(list(embs_variation.keys()), k=n_var):
-            result[idx] = embs_variation[k]; idx += 1
-    if n_base > 0 and embs_baseline:
-        for k in rng.choices(list(embs_baseline.keys()), k=n_base):
-            result[idx] = embs_baseline[k]; idx += 1
-    return result
+    parts = []
+    if n_var > 0 and len(arr_variation) > 0:
+        parts.append(arr_variation[rng.choices(range(len(arr_variation)), k=n_var)])
+    if n_base > 0 and len(arr_baseline) > 0:
+        parts.append(arr_baseline[rng.choices(range(len(arr_baseline)), k=n_base)])
+    return np.vstack(parts) if parts else None
 
 
-def compute_apd(embs_t0, embs_t1, sample_m, resamples_r, rng):
-    """APD with subsampling. Returns (mean, se) or (None, None)."""
-    ids0, ids1 = list(embs_t0.keys()), list(embs_t1.keys())
-    if len(ids0) < 2 or len(ids1) < 2:
+def compute_apd(arr_t0, arr_t1, sample_m, resamples_r, rng):
+    """Vectorized APD: one matrix multiply per resample instead of nested loop."""
+    if len(arr_t0) < 2 or len(arr_t1) < 2:
         return None, None
 
-    m0, m1 = min(sample_m, len(ids0)), min(sample_m, len(ids1))
+    # Pre-normalise once
+    norm_t0 = arr_t0 / np.linalg.norm(arr_t0, axis=1, keepdims=True)
+    norm_t1 = arr_t1 / np.linalg.norm(arr_t1, axis=1, keepdims=True)
+
+    m0 = min(sample_m, len(arr_t0))
+    m1 = min(sample_m, len(arr_t1))
+
     samples = []
     for _ in range(resamples_r):
-        s0 = rng.choices(ids0, k=m0)
-        s1 = rng.choices(ids1, k=m1)
-        dists = [cosine(embs_t0[a], embs_t1[b])
-                 for a in s0 for b in s1
-                 if not np.isnan(cosine(embs_t0[a], embs_t1[b]))]
-        if dists:
-            samples.append(np.mean(dists))
+        idx0 = rng.choices(range(len(arr_t0)), k=m0)
+        idx1 = rng.choices(range(len(arr_t1)), k=m1)
+        # cosine distance matrix (m0 × m1) via single BLAS matmul
+        dist = 1.0 - norm_t0[idx0] @ norm_t1[idx1].T
+        valid = dist[~np.isnan(dist)]
+        if len(valid):
+            samples.append(valid.mean())
 
     if not samples:
         return None, None
@@ -81,6 +82,9 @@ def main():
             continue
         embs_baseline = load_pkl(baseline_path)
 
+        # Pre-stack baseline once as numpy array
+        arr_baseline = np.array(list(embs_baseline.values()))
+
         for axis, variations in cfg.AXIS_VARIATIONS.items():
             for var in variations:
                 var_path = os.path.join(cfg.BENCHMARK_EMBEDDINGS_DIR,
@@ -88,15 +92,17 @@ def main():
                 if not os.path.exists(var_path):
                     print(f"[warn] missing {word}_{axis}_{var}.pkl")
                     continue
-                embs_var = load_pkl(var_path)
+                arr_var = np.array(list(load_pkl(var_path).values()))
 
                 for alpha in cfg.ALPHA_LEVELS:
-                    embs_t1 = build_mixed_t1(
-                        embs_baseline, embs_var, alpha,
+                    arr_t1 = build_mixed_t1(
+                        arr_baseline, arr_var, alpha,
                         cfg.BENCHMARK_T1_SIZE, rng,
                     )
+                    if arr_t1 is None:
+                        continue
                     mean_apd, se_apd = compute_apd(
-                        embs_baseline, embs_t1,
+                        arr_baseline, arr_t1,
                         cfg.APD_SAMPLE_M, cfg.APD_RESAMPLES_R, rng,
                     )
                     if mean_apd is not None:
